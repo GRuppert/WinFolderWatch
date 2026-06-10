@@ -2,7 +2,10 @@ package com.avantra.folderwatch;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -171,6 +174,40 @@ class StableFileWatcherTest {
         watcher.accept(event(EventKind.OVERFLOW, null, null));
         assertEquals(1, events.size());
         assertEquals(StableEvent.Kind.OVERFLOW, events.get(0).kind());
+    }
+
+    @Test
+    void directoriesAreNotSurfacedButFilesAre(@TempDir Path dir) throws IOException {
+        // Real probe + real filesystem so the directory check is genuinely exercised.
+        StableFileWatcher fileOnly = StableFileWatcher.builder(events::add)
+                .quietPeriod(QUIET).scheduler(clock).build();
+
+        Path sub = Files.createDirectory(dir.resolve("camera"));
+        Path file = dir.resolve("photo.jpg");
+        Files.writeString(file, "jpeg");
+
+        // Mirrors copying a file into a subfolder: the folder's mtime bumps AND a file appears.
+        fileOnly.accept(new FileEvent(1, dir, dir.relativize(sub), null, EventKind.CREATED, seq++));
+        fileOnly.accept(new FileEvent(1, dir, dir.relativize(file), null, EventKind.CREATED, seq++));
+        clock.advance(QUIET);
+
+        assertEquals(1, events.size(), "the subfolder must not surface, only the file");
+        assertEquals(StableEvent.Kind.READY, events.get(0).kind());
+        assertEquals(Path.of("photo.jpg"), events.get(0).relativePath());
+    }
+
+    @Test
+    void directoriesSurfaceWhenOptedIn(@TempDir Path dir) throws IOException {
+        StableFileWatcher withDirs = StableFileWatcher.builder(events::add)
+                .quietPeriod(QUIET).scheduler(clock).includeDirectories(true).build();
+
+        Path sub = Files.createDirectory(dir.resolve("camera"));
+        withDirs.accept(new FileEvent(1, dir, dir.relativize(sub), null, EventKind.CREATED, seq++));
+        clock.advance(QUIET);
+
+        assertEquals(1, events.size());
+        assertEquals(StableEvent.Kind.READY, events.get(0).kind());
+        assertEquals(Path.of("camera"), events.get(0).relativePath());
     }
 
     @Test

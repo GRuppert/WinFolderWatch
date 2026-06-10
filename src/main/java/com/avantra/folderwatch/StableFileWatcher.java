@@ -1,5 +1,7 @@
 package com.avantra.folderwatch;
 
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -30,6 +32,19 @@ import java.util.function.Consumer;
  * {@link StableEvent.Kind#DELETED}; a rename <em>into</em> the tree behaves like a new file and
  * surfaces as {@link StableEvent.Kind#READY}.
  *
+ * <p>Note on folders: deleting or moving out a <em>directory</em> yields a single
+ * {@link StableEvent.Kind#DELETED} naming only the folder — {@code ReadDirectoryChangesW} never
+ * enumerates the folder's children, so no per-file deletes follow. Treat a {@code DELETED} whose path
+ * was a directory as "the whole subtree under this path is gone" and purge by prefix downstream.
+ * (Per-file deletes arrive only when files are removed individually, e.g. a recursive Shift+Delete.)
+ *
+ * <p><b>Directories are not surfaced by default.</b> Adding an entry to a directory bumps that
+ * directory's last-write time, so the kernel reports the directory as modified too — and because a
+ * directory stops changing as soon as the entry is added, it would otherwise "settle" (and emit
+ * READY) <em>before</em> the file inside it finishes copying. Since a directory never finishes
+ * being written, settled {@code READY}/{@code RENAMED} events are emitted for regular files only.
+ * Enable {@link Builder#includeDirectories(boolean)} to opt back in.
+ *
  * <p>Tuned for media ingestion (large ARW/video files, rare writes, latency-tolerant): the defaults
  * use a 2&nbsp;s quiet period, the rename-in-place probe, and a 500&nbsp;ms→5&nbsp;s backoff that
  * retries indefinitely — so a multi-minute copy of a large file is awaited rather than mis-reported.
@@ -43,6 +58,7 @@ public final class StableFileWatcher implements Consumer<FileEvent>, AutoCloseab
     private final StabilityProbe probe;
     private final Scheduler scheduler;
     private final boolean ownsScheduler;
+    private final boolean includeDirectories;
     private final Consumer<StableEvent> sink;
 
     private final Object lock = new Object();
@@ -68,6 +84,7 @@ public final class StableFileWatcher implements Consumer<FileEvent>, AutoCloseab
         this.probe = b.probe;
         this.scheduler = b.scheduler != null ? b.scheduler : Scheduler.systemScheduler();
         this.ownsScheduler = b.scheduler == null;
+        this.includeDirectories = b.includeDirectories;
         this.sink = Objects.requireNonNull(b.sink, "sink");
     }
 
@@ -87,6 +104,9 @@ public final class StableFileWatcher implements Consumer<FileEvent>, AutoCloseab
         synchronized (lock) {
             switch (ev.kind()) {
                 case CREATED, MODIFIED -> touch(ev.root(), ev.relativePath(), null);
+                // A folder delete/move-out arrives as a single DELETED (or rename-out) naming only the
+                // folder; the kernel never lists its children, so downstream should treat a delete
+                // whose path was a directory as "the whole subtree is gone" (purge by prefix).
                 case DELETED -> out.add(remove(ev.root(), ev.relativePath()));
                 case RENAMED -> {
                     Path oldRel = ev.oldRelativePath();
@@ -145,6 +165,10 @@ public final class StableFileWatcher implements Consumer<FileEvent>, AutoCloseab
             if (p == null || p.generation != generation) {
                 return; // superseded by a newer write, a delete, or already settled
             }
+            if (!includeDirectories && Files.isDirectory(abs, LinkOption.NOFOLLOW_LINKS)) {
+                pending.remove(abs); // a directory's mtime bump is not a finished write — drop it
+                return;
+            }
             switch (probe.probe(abs)) {
                 case READY -> {
                     pending.remove(abs);
@@ -182,6 +206,7 @@ public final class StableFileWatcher implements Consumer<FileEvent>, AutoCloseab
                 Duration.ofMillis(500), Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(5));
         private StabilityProbe probe = StabilityProbe.RENAME_IN_PLACE;
         private Scheduler scheduler; // null → owned system scheduler
+        private boolean includeDirectories = false;
 
         private Builder(Consumer<StableEvent> sink) {
             this.sink = sink;
@@ -210,6 +235,16 @@ public final class StableFileWatcher implements Consumer<FileEvent>, AutoCloseab
         /** Inject a scheduler (e.g. a deterministic one for tests). If unset, one is created/owned. */
         public Builder scheduler(Scheduler scheduler) {
             this.scheduler = scheduler;
+            return this;
+        }
+
+        /**
+         * Whether to surface settled directory events. Default {@code false}: only regular files
+         * emit {@code READY}/{@code RENAMED}, so a copied-into subfolder does not "settle" ahead of
+         * the file it received.
+         */
+        public Builder includeDirectories(boolean includeDirectories) {
+            this.includeDirectories = includeDirectories;
             return this;
         }
 

@@ -38,6 +38,19 @@ surfaces a path only once it has settled:
 An in-tree rename surfaces as a single `RENAMED(old → new)` once the new name settles; a rename out
 of the tree becomes `DELETED`, a rename into the tree becomes `READY`.
 
+**Directories are not surfaced as READY by default.** Adding an entry bumps the parent directory's
+last-write time, so the kernel reports the directory as modified too. Because a directory stops
+changing as soon as the entry is added, it would otherwise settle (and emit `READY`) *before* the
+file inside it finishes copying. Settled `READY`/`RENAMED` events are emitted for regular files only;
+opt back in with `.includeDirectories(true)`.
+
+**A folder delete/move truncates the subtree.** `ReadDirectoryChangesW` reports neither an entry's
+type nor a directory's children, so deleting a folder (or sending it to the Recycle Bin, which is a
+move out of the tree) yields a *single* `DELETED` naming only the folder — nothing about the files
+inside. Downstream should treat a `DELETED` whose path was a directory as "the whole subtree under
+this path is gone" and purge by prefix. (Per-file `DELETED` events arrive only when files are removed
+individually, e.g. a recursive `Shift+Delete`.)
+
 The default probe is **`renameTo(self)`** — `MoveFileExW` needs `DELETE` access on the source, so it
 fails with `ERROR_SHARING_VIOLATION` while any writer holds the file open without `FILE_SHARE_DELETE`
 (cameras, importers, recorders, editors). A successful self-rename is therefore a reliable
